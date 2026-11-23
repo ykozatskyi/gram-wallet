@@ -1,5 +1,6 @@
 using System.Text;
 using GramWalletService.Configuration;
+using GramWalletService.Services;
 using GramWalletService.Ton;
 using Telegram.Bot;
 using Telegram.Bot.Types;
@@ -9,25 +10,37 @@ namespace GramWalletService.Payouts;
 
 internal sealed class TelegramPayoutNotifier : IPayoutNotifier
 {
+    private static readonly TimeSpan QuoteBudget = TimeSpan.FromSeconds(2);
+
     private readonly ITelegramBotClient _bot;
+    private readonly GramUsdtQuote _quotes;
     private readonly AppOptions _options;
     private readonly ILogger<TelegramPayoutNotifier> _logger;
 
-    public TelegramPayoutNotifier(ITelegramBotClient bot, AppOptions options, ILogger<TelegramPayoutNotifier> logger)
+    public TelegramPayoutNotifier(
+        ITelegramBotClient bot,
+        GramUsdtQuote quotes,
+        AppOptions options,
+        ILogger<TelegramPayoutNotifier> logger)
     {
         _bot = bot;
+        _quotes = quotes;
         _options = options;
         _logger = logger;
     }
 
-    public Task NotifyAsync(PayoutNotice notice, CancellationToken cancellationToken)
+    public async Task NotifyAsync(PayoutNotice notice, CancellationToken cancellationToken)
     {
-        return SendAsync(Text(notice), cancellationToken);
+        var usdt = await QuoteAsync(notice.Amount, cancellationToken).ConfigureAwait(false);
+        await SendAsync(Text(notice, usdt), cancellationToken).ConfigureAwait(false);
     }
 
-    public Task NotifyDepositAsync(DepositNotice notice, CancellationToken cancellationToken)
+    public async Task NotifyDepositAsync(DepositNotice notice, CancellationToken cancellationToken)
     {
-        return SendAsync(TopUp(notice), cancellationToken);
+        var price = notice.Credits.Count == 0
+            ? null
+            : await TryPriceAsync(cancellationToken).ConfigureAwait(false);
+        await SendAsync(TopUp(notice, price), cancellationToken).ConfigureAwait(false);
     }
 
     private async Task SendAsync(string text, CancellationToken cancellationToken)
@@ -47,34 +60,71 @@ internal sealed class TelegramPayoutNotifier : IPayoutNotifier
         }
     }
 
-    private static string Text(PayoutNotice notice)
+    private async Task<string?> QuoteAsync(string? gram, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(gram))
+            return null;
+
+        var price = await TryPriceAsync(cancellationToken).ConfigureAwait(false);
+        return price is null ? null : GramUsdtQuote.Format(gram, price.Value);
+    }
+
+    private async Task<decimal?> TryPriceAsync(CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return null;
+
+        try
+        {
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            budget.CancelAfter(QuoteBudget);
+            return await _quotes.PriceAsync(budget.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("USDT quote for a notice timed out.");
+            return null;
+        }
+    }
+
+    private static string Text(PayoutNotice notice, string? usdt)
     {
         var amount = Esc(notice.Amount ?? "?");
         var destination = Esc(notice.Destination is null ? "?" : TonAddress.Shorten(notice.Destination));
         var detail = string.IsNullOrWhiteSpace(notice.Detail) ? null : Esc(notice.Detail);
+        var money = Money(amount, usdt, destination);
         return notice.Kind switch
         {
-            PayoutNoticeKind.Confirmed => Confirmed(amount, destination, notice.ExplorerUrl),
-            PayoutNoticeKind.Failed => "❌ <b>Payout failed</b>\n\n" + amount + " GRAM → <code>" + destination + "</code>"
+            PayoutNoticeKind.Confirmed => Confirmed(money, notice.ExplorerUrl),
+            PayoutNoticeKind.Failed => "❌ <b>Payout failed</b>\n\n" + money
                 + (detail is null ? "" : "\n" + detail),
-            PayoutNoticeKind.NeedsReview => "👀 <b>A payout needs a look</b>\n\n" + amount + " GRAM → <code>" + destination + "</code>\n"
+            PayoutNoticeKind.NeedsReview => "👀 <b>A payout needs a look</b>\n\n" + money + "\n"
                 + (detail ?? "I couldn't prove it landed, so I did not send it again."),
-            PayoutNoticeKind.InsufficientBalance => "⚠️ <b>Not enough GRAM</b>\n\n" + amount + " GRAM → <code>" + destination + "</code>\nIt stays queued until the wallet can cover it.",
-            PayoutNoticeKind.Queued => Queued(amount, destination, detail),
+            PayoutNoticeKind.InsufficientBalance => "⚠️ <b>Not enough GRAM</b>\n\n" + money + "\nIt stays queued until the wallet can cover it.",
+            PayoutNoticeKind.Queued => Queued(money, detail),
             _ => "⚠️ TON Center has been unreachable for a few minutes. Payouts are waiting."
         };
     }
 
-    private static string Queued(string amount, string destination, string? comment)
+    private static string Money(string amount, string? usdt, string destination)
     {
-        var text = "⏳ <b>Payout queued</b>\n\n" + amount + " GRAM → <code>" + destination + "</code>";
+        var text = amount + " GRAM → <code>" + destination + "</code>";
+        if (string.IsNullOrWhiteSpace(usdt))
+            return text;
+
+        return text + "\n≈ <b>" + Esc(usdt) + " USDT</b>";
+    }
+
+    private static string Queued(string money, string? comment)
+    {
+        var text = "⏳ <b>Payout queued</b>\n\n" + money;
         if (comment is not null)
             text += "\n<i>" + comment + "</i>";
 
         return text;
     }
 
-    private static string TopUp(DepositNotice notice)
+    private static string TopUp(DepositNotice notice, decimal? price)
     {
         var text = new StringBuilder()
             .AppendLine("💰 <b>Balance topped up</b>")
@@ -87,10 +137,17 @@ internal sealed class TelegramPayoutNotifier : IPayoutNotifier
                 text.Append(" from <code>").Append(Esc(TonAddress.Shorten(credit.From))).Append("</code>");
 
             text.AppendLine();
+            var usdt = price is null ? null : GramUsdtQuote.Format(credit.Amount, price.Value);
+            if (!string.IsNullOrWhiteSpace(usdt))
+                text.Append("≈ <b>").Append(Esc(usdt)).AppendLine(" USDT</b>");
         }
 
         if (!string.IsNullOrWhiteSpace(notice.Balance))
+        {
             text.Append("Balance is <b>").Append(Esc(notice.Balance)).AppendLine(" GRAM</b> now");
+            if (!string.IsNullOrWhiteSpace(notice.BalanceUsdt))
+                text.Append("≈ <b>").Append(Esc(notice.BalanceUsdt)).AppendLine(" USDT</b>");
+        }
 
         if (!string.IsNullOrWhiteSpace(notice.ExplorerUrl))
             text.Append("<a href=\"").Append(Attr(notice.ExplorerUrl)).Append("\">Tonviewer</a>");
@@ -98,9 +155,9 @@ internal sealed class TelegramPayoutNotifier : IPayoutNotifier
         return text.ToString().TrimEnd();
     }
 
-    private static string Confirmed(string amount, string destination, string? explorerUrl)
+    private static string Confirmed(string money, string? explorerUrl)
     {
-        var text = "✅ <b>Payout sent</b>\n\n" + amount + " GRAM → <code>" + destination + "</code>";
+        var text = "✅ <b>Payout sent</b>\n\n" + money;
         if (!string.IsNullOrWhiteSpace(explorerUrl))
             text += "\n<a href=\"" + Esc(explorerUrl).Replace("\"", "&quot;", StringComparison.Ordinal) + "\">Tonviewer</a>";
 

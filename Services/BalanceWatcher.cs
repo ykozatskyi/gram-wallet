@@ -18,17 +18,20 @@ internal sealed class BalanceWatcher : BackgroundService
 
     private readonly GramWalletService _wallet;
     private readonly IPayoutNotifier _notifier;
+    private readonly GramUsdtQuote _quotes;
     private readonly ILogger<BalanceWatcher> _logger;
     private readonly string _cursorPath;
 
     public BalanceWatcher(
         GramWalletService wallet,
         IPayoutNotifier notifier,
+        GramUsdtQuote quotes,
         IHostEnvironment environment,
         ILogger<BalanceWatcher> logger)
     {
         _wallet = wallet;
         _notifier = notifier;
+        _quotes = quotes;
         _logger = logger;
         _cursorPath = Path.Combine(environment.ContentRootPath, "data", "deposit-cursor.json");
     }
@@ -152,8 +155,9 @@ internal sealed class BalanceWatcher : BackgroundService
 
         fresh.Reverse();
         string? balance = null;
+        string? balanceUsdt = null;
         if (fresh.Any(transaction => Credits(transaction).Count > 0))
-            balance = await TryBalanceAsync(cancellationToken).ConfigureAwait(false);
+            (balance, balanceUsdt) = await TryBalanceAsync(cancellationToken).ConfigureAwait(false);
 
         foreach (var transaction in fresh)
         {
@@ -161,7 +165,7 @@ internal sealed class BalanceWatcher : BackgroundService
             if (credits.Count > 0)
             {
                 await _notifier.NotifyDepositAsync(
-                    new DepositNotice(credits, balance, transaction.ExplorerUrl),
+                    new DepositNotice(credits, balance, balanceUsdt, transaction.ExplorerUrl),
                     cancellationToken).ConfigureAwait(false);
                 _logger.LogInformation(
                     "Wallet topped up by {Amount} GRAM.",
@@ -172,17 +176,18 @@ internal sealed class BalanceWatcher : BackgroundService
         }
     }
 
-    private async Task<string?> TryBalanceAsync(CancellationToken cancellationToken)
+    private async Task<(string? Gram, string? Usdt)> TryBalanceAsync(CancellationToken cancellationToken)
     {
         try
         {
             var balance = await _wallet.GetBalanceAsync(cancellationToken).ConfigureAwait(false);
-            return balance.Balance;
+            var usdt = await _quotes.QuoteAsync(balance.Balance, cancellationToken).ConfigureAwait(false);
+            return (balance.Balance, usdt);
         }
         catch (TonCenterException ex)
         {
             _logger.LogWarning("Balance after a top-up could not be read ({Kind}).", ex.Kind);
-            return null;
+            return (null, null);
         }
     }
 

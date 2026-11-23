@@ -23,6 +23,7 @@ internal sealed record DepositCredit(string Amount, string? From);
 internal sealed record DepositNotice(
     IReadOnlyList<DepositCredit> Credits,
     string? Balance,
+    string? BalanceUsdt,
     string? ExplorerUrl);
 
 internal interface IPayoutNotifier

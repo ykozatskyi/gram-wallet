@@ -34,6 +34,7 @@ public sealed class Program
         var appOptions = AppOptions.Create(builder.Configuration);
         Services.GramWalletService.SelfCheck();
         BalanceWatcher.SelfCheck();
+        GramUsdtQuote.SelfCheck();
         PayoutVerifier.SelfCheck();
         builder.Services.AddSingleton(appOptions);
         builder.Services.AddSingleton(TimeProvider.System);
@@ -54,6 +55,14 @@ public sealed class Program
                 client.DefaultRequestHeaders.TryAddWithoutValidation("X-API-Key", options.TonApiKey);
         });
         builder.Services.AddSingleton<TonCenterClient>();
+        builder.Services.AddHttpClient(GramUsdtQuote.HttpClientName, client =>
+        {
+            client.BaseAddress = new Uri("https://api.binance.com/");
+            client.Timeout = TimeSpan.FromSeconds(5);
+            client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("GramWalletService/1.0");
+        });
+        builder.Services.AddSingleton<GramUsdtQuote>();
         builder.Services.AddSingleton<Services.GramWalletService>();
         builder.Services.AddSingleton<IWalletSigner>(serviceProvider => TonWalletSigner.Create(
             serviceProvider.GetRequiredService<AppOptions>(),

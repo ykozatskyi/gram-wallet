@@ -1,5 +1,6 @@
 using System.Globalization;
 using GramWalletService.Configuration;
+using GramWalletService.Models;
 using GramWalletService.Payouts;
 using GramWalletService.Services;
 using GramWalletService.Ton;
@@ -17,6 +18,7 @@ internal sealed class TelegramUpdateHandler
 
     private readonly Services.GramWalletService _wallet;
     private readonly PayoutService _payouts;
+    private readonly GramUsdtQuote _quotes;
     private readonly AppOptions _options;
     private readonly ILogger<TelegramUpdateHandler> _logger;
     private readonly object _withdrawLock = new();
@@ -25,11 +27,13 @@ internal sealed class TelegramUpdateHandler
     public TelegramUpdateHandler(
         Services.GramWalletService wallet,
         PayoutService payouts,
+        GramUsdtQuote quotes,
         AppOptions options,
         ILogger<TelegramUpdateHandler> logger)
     {
         _wallet = wallet;
         _payouts = payouts;
+        _quotes = quotes;
         _options = options;
         _logger = logger;
     }
@@ -194,8 +198,8 @@ internal sealed class TelegramUpdateHandler
         {
             try
             {
-                var balance = await _wallet.GetBalanceAsync(ct).ConfigureAwait(false);
-                return TelegramScreens.Menu(_options, balance);
+                var (balance, usdt) = await LoadQuotedBalanceAsync(ct).ConfigureAwait(false);
+                return TelegramScreens.Menu(_options, balance, usdt);
             }
             catch (Ton.TonCenterException ex)
             {
@@ -218,8 +222,8 @@ internal sealed class TelegramUpdateHandler
     {
         return ShowAsync(bot, chatId, messageId, async ct =>
         {
-            var balance = await _wallet.GetBalanceAsync(ct).ConfigureAwait(false);
-            return TelegramScreens.Balance(balance);
+            var (balance, usdt) = await LoadQuotedBalanceAsync(ct).ConfigureAwait(false);
+            return TelegramScreens.Balance(balance, usdt);
         }, cancellationToken);
     }
 
@@ -484,7 +488,8 @@ internal sealed class TelegramUpdateHandler
                 case WithdrawStep.Address:
                     return TelegramScreens.WithdrawAddress(_options.NetworkLabel, problem);
                 case WithdrawStep.Amount:
-                    return TelegramScreens.WithdrawAmount(address, await TryBalanceTextAsync(ct).ConfigureAwait(false), MaxPayoutText(), problem);
+                    var (balance, usdt) = await TryQuotedBalanceAsync(ct).ConfigureAwait(false);
+                    return TelegramScreens.WithdrawAmount(address, balance, usdt, MaxPayoutText(), problem);
                 case WithdrawStep.Memo:
                     return TelegramScreens.WithdrawMemo(address, amount, problem);
                 default:
@@ -502,17 +507,24 @@ internal sealed class TelegramUpdateHandler
         }
     }
 
-    private async Task<string?> TryBalanceTextAsync(CancellationToken cancellationToken)
+    private async Task<(WalletBalanceDto Balance, string? Usdt)> LoadQuotedBalanceAsync(CancellationToken cancellationToken)
+    {
+        var balance = await _wallet.GetBalanceAsync(cancellationToken).ConfigureAwait(false);
+        var usdt = await _quotes.QuoteAsync(balance.Balance, cancellationToken).ConfigureAwait(false);
+        return (balance, usdt);
+    }
+
+    private async Task<(string? Gram, string? Usdt)> TryQuotedBalanceAsync(CancellationToken cancellationToken)
     {
         try
         {
-            var balance = await _wallet.GetBalanceAsync(cancellationToken).ConfigureAwait(false);
-            return balance.Balance;
+            var (balance, usdt) = await LoadQuotedBalanceAsync(cancellationToken).ConfigureAwait(false);
+            return (balance.Balance, usdt);
         }
         catch (TonCenterException ex)
         {
             _logger.LogWarning("Withdraw balance check failed ({Kind}).", ex.Kind);
-            return null;
+            return (null, null);
         }
     }
 
