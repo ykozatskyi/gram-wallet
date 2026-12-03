@@ -118,6 +118,12 @@ internal sealed class TelegramUpdateHandler
             return;
         }
 
+        if (TryReadFailReview(callback.Data, out var payoutId))
+        {
+            await FailReviewAsync(bot, callback, message, payoutId, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         if (!TryReadCallback(callback.Data, out var action, out var offset))
         {
             _logger.LogInformation("Ignored an invalid Telegram callback.");
@@ -636,6 +642,77 @@ internal sealed class TelegramUpdateHandler
         }
     }
 
+    private async Task FailReviewAsync(
+        ITelegramBotClient bot,
+        CallbackQuery callback,
+        Message message,
+        Guid payoutId,
+        CancellationToken cancellationToken)
+    {
+        ReviewFailResult result;
+        try
+        {
+            result = await _payouts.FailReviewAsync(payoutId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning("Couldn't mark payout {PayoutId} as failed ({Type}).", payoutId, ex.GetType().Name);
+            await AnswerAsync(bot, callback, "Couldn't mark it as failed.", cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var answer = result switch
+        {
+            ReviewFailResult.Failed => "Marked as failed.",
+            ReviewFailResult.AlreadyFailed => "Already failed.",
+            ReviewFailResult.Missing => "That payout is gone.",
+            _ => "That payout can't be failed."
+        };
+        await AnswerAsync(bot, callback, answer, cancellationToken).ConfigureAwait(false);
+        if (result is ReviewFailResult.Failed or ReviewFailResult.AlreadyFailed)
+            await ClearFailButtonAsync(bot, message, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ClearFailButtonAsync(ITelegramBotClient bot, Message message, CancellationToken cancellationToken)
+    {
+        var text = message.Text ?? "";
+        const string mark = "\n\nMarked as failed.";
+        if (!text.Contains(mark, StringComparison.Ordinal))
+            text += mark;
+
+        var keyboard = new InlineKeyboardMarkup(Array.Empty<IEnumerable<InlineKeyboardButton>>());
+        try
+        {
+            if (text.Length == 0)
+            {
+                await bot.EditMessageReplyMarkup(
+                    chatId: message.Chat.Id,
+                    messageId: message.Id,
+                    replyMarkup: keyboard,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            await bot.EditMessageText(
+                chatId: message.Chat.Id,
+                messageId: message.Id,
+                text: text,
+                replyMarkup: keyboard,
+                linkPreviewOptions: new LinkPreviewOptions { IsDisabled = true },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (ApiRequestException ex) when (IsNotModified(ex))
+        {
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(
+                "Could not update the review notice {MessageId}: {Message}",
+                message.Id,
+                SecretRedactor.Redact(ex.Message, _options));
+        }
+    }
+
     private async Task AnswerAsync(ITelegramBotClient bot, CallbackQuery callback, string? text, CancellationToken cancellationToken)
     {
         try
@@ -646,6 +723,20 @@ internal sealed class TelegramUpdateHandler
         {
             _logger.LogDebug("Could not answer a Telegram callback: {Message}", SecretRedactor.Redact(ex.Message, _options));
         }
+    }
+
+    private static bool TryReadFailReview(string? data, out Guid payoutId)
+    {
+        payoutId = Guid.Empty;
+        const string prefix = "gw:pf:";
+        if (string.IsNullOrEmpty(data)
+            || data.Length != prefix.Length + 32
+            || !data.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return Guid.TryParseExact(data[prefix.Length..], "N", out payoutId);
     }
 
     private static bool TryReadCallback(string? data, out string action, out int offset)

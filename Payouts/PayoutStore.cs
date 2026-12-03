@@ -172,6 +172,31 @@ internal sealed class PayoutStore
         }
     }
 
+    public async Task<ReviewFailResult> FailReviewAsync(Guid id, CancellationToken cancellationToken)
+    {
+        await using var db = await _factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var entity = await LockAndLoadAsync(db, id, cancellationToken).ConfigureAwait(false);
+        if (entity is null)
+            return ReviewFailResult.Missing;
+
+        if (entity.Status == PayoutStatus.Failed)
+            return ReviewFailResult.AlreadyFailed;
+
+        if (entity.Status != PayoutStatus.NeedsReview)
+            return ReviewFailResult.NotReview;
+
+        Apply(entity, record =>
+        {
+            record.Status = PayoutStatus.Failed;
+            record.LastError = "Marked as failed from Telegram.";
+            record.TerminalNotified = true;
+        });
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return ReviewFailResult.Failed;
+    }
+
     public async Task UpdateAsync(Guid id, Action<PayoutRecord> change, CancellationToken cancellationToken)
     {
         await using var db = await _factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);

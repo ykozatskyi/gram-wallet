@@ -5,6 +5,7 @@ using GramWalletService.Ton;
 using Telegram.Bot;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
+using Telegram.Bot.Types.ReplyMarkups;
 
 namespace GramWalletService.Payouts;
 
@@ -32,7 +33,7 @@ internal sealed class TelegramPayoutNotifier : IPayoutNotifier
     public async Task NotifyAsync(PayoutNotice notice, CancellationToken cancellationToken)
     {
         var usdt = await QuoteAsync(notice.Amount, cancellationToken).ConfigureAwait(false);
-        await SendAsync(Text(notice, usdt), cancellationToken).ConfigureAwait(false);
+        await SendAsync(Text(notice, usdt), FailButton(notice), cancellationToken).ConfigureAwait(false);
     }
 
     public async Task NotifyDepositAsync(DepositNotice notice, CancellationToken cancellationToken)
@@ -40,10 +41,10 @@ internal sealed class TelegramPayoutNotifier : IPayoutNotifier
         var price = notice.Credits.Count == 0
             ? null
             : await TryPriceAsync(cancellationToken).ConfigureAwait(false);
-        await SendAsync(TopUp(notice, price), cancellationToken).ConfigureAwait(false);
+        await SendAsync(TopUp(notice, price), keyboard: null, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task SendAsync(string text, CancellationToken cancellationToken)
+    private async Task SendAsync(string text, InlineKeyboardMarkup? keyboard, CancellationToken cancellationToken)
     {
         try
         {
@@ -51,6 +52,7 @@ internal sealed class TelegramPayoutNotifier : IPayoutNotifier
                 chatId: _options.TelegramAdminId,
                 text: text,
                 parseMode: ParseMode.Html,
+                replyMarkup: keyboard,
                 linkPreviewOptions: new LinkPreviewOptions { IsDisabled = true },
                 cancellationToken: cancellationToken).ConfigureAwait(false);
         }
@@ -85,6 +87,15 @@ internal sealed class TelegramPayoutNotifier : IPayoutNotifier
             _logger.LogWarning("USDT quote for a notice timed out.");
             return null;
         }
+    }
+
+    private static InlineKeyboardMarkup? FailButton(PayoutNotice notice)
+    {
+        if (notice.Kind != PayoutNoticeKind.NeedsReview || notice.PayoutId is not Guid id)
+            return null;
+
+        return new InlineKeyboardMarkup(
+            InlineKeyboardButton.WithCallbackData("Mark as Failed", "gw:pf:" + id.ToString("N")));
     }
 
     private static string Text(PayoutNotice notice, string? usdt)

@@ -179,6 +179,15 @@ internal sealed class PayoutService
             notify);
     }
 
+    internal async Task<ReviewFailResult> FailReviewAsync(Guid id, CancellationToken cancellationToken)
+    {
+        var result = await _store.FailReviewAsync(id, cancellationToken).ConfigureAwait(false);
+        if (result == ReviewFailResult.Failed)
+            _logger.LogInformation("Payout {PayoutId} NeedsReview -> Failed.", id);
+
+        return result;
+    }
+
     internal async Task<string> PauseAsync(CancellationToken cancellationToken)
     {
         await _store.SetPausedAsync(true, cancellationToken).ConfigureAwait(false);

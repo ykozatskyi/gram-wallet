@@ -31,6 +31,14 @@ public enum PayoutStatus
     NeedsReview
 }
 
+internal enum ReviewFailResult
+{
+    Missing,
+    Failed,
+    AlreadyFailed,
+    NotReview
+}
+
 public enum SendDisposition
 {
     None,
